@@ -1,0 +1,320 @@
+import React, { useState } from 'react';
+// TNF DraftKings Lineup Generator
+// Single-file React component (Tailwind CSS assumed available globally)
+// Features:
+// - Upload a CSV with at least these columns: Name, Position, Team, Salary, Projected
+// - Configure salary cap and positional rules (defaults match DraftKings NFL)
+// - Generate top N valid lineups by projected points using a backtracking search with pruning
+// - Export results as CSV
+// Notes: This component is designed to run in a modern React app. It uses PapaParse for CSV parsing.
+
+import Papa from 'papaparse';
+
+export default function TNFLineupApp() {
+  const [players, setPlayers] = useState([]);
+  const [salaryCap, setSalaryCap] = useState(50000);
+  const [topN, setTopN] = useState(10);
+  const [results, setResults] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+
+  // DraftKings default roster slots
+  const defaultSlots = {
+    QB: 1,
+    RB: 2,
+    WR: 3,
+    TE: 1,
+    FLEX: 1, // RB/WR/TE
+    DST: 1,
+  };
+
+  const flexAllowed = ['RB', 'WR', 'TE'];
+
+  function handleFile(e) {
+    setError('');
+    const file = e.target.files[0];
+    if (!file) return;
+    Papa.parse(file, {
+      header: true,
+      skipEmptyLines: true,
+      complete: (res) => {
+        const parsed = res.data.map((row, i) => {
+          // Normalize fields
+          const name = row.Name || row.name || row.Player || row.player;
+          const position = (row.Position || row.position || row.Pos || row.pos || '').toUpperCase();
+          const team = row.Team || row.team || '';
+          const salaryRaw = row.Salary || row.salary || row.SAL || row.SALARY || '';
+          const projectedRaw = row.Projected || row.projected || row.Proj || row.proj || row.Projection || row.projection || '';
+
+          const salary = Number(String(salaryRaw).replace(/[^0-9.]/g, '')) || 0;
+          const projected = Number(String(projectedRaw).replace(/[^0-9.\-]/g, '')) || 0;
+
+          return {
+            id: `${name}-${i}`,
+            name,
+            position,
+            team,
+            salary,
+            projected,
+          };
+        }).filter(p => p.name && p.position && p.salary > 0);
+
+        if (parsed.length === 0) {
+          setError('No valid player rows found. Make sure your CSV has Name, Position, and Salary columns.');
+        }
+
+        setPlayers(parsed);
+      },
+      error: (err) => setError(String(err)),
+    });
+  }
+
+  // Generate lineups using backtracking
+  function generateLineups() {
+    setError('');
+    setResults([]);
+    if (players.length === 0) {
+      setError('Please upload a CSV of player salaries and projections first.');
+      return;
+    }
+
+    setLoading(true);
+
+    // Group players by position, but we'll also keep a flat list sorted by projected descending
+    const pool = players.slice();
+    // filter to only standard positions we care about
+    const allowedPositions = ['QB', 'RB', 'WR', 'TE', 'DST'];
+    const filtered = pool.filter(p => allowedPositions.includes(p.position));
+
+    if (filtered.length < 9) {
+      setError('Not enough players in the standard positions to build a lineup.');
+      setLoading(false);
+      return;
+    }
+
+    // Sort descending by projected to improve pruning
+    filtered.sort((a,b) => b.projected - a.projected);
+
+    // Precompute prefix sums of projected for upper-bound pruning
+    const prefixProjected = [];
+    for (let i = 0; i < filtered.length; i++) {
+      prefixProjected[i] = (i===0 ? filtered[0].projected : prefixProjected[i-1] + filtered[i].projected);
+    }
+
+    const targetSlots = JSON.parse(JSON.stringify(defaultSlots));
+
+    const bestLineups = [];
+
+    // Backtracking state
+    function backtrack(index, lineup, counts, salaryLeft, projTotal, startIdx) {
+      // counts: {QB:0,...,FLEX:0}
+      // If lineup complete
+      const totalSlots = targetSlots.QB + targetSlots.RB + targetSlots.WR + targetSlots.TE + targetSlots.FLEX + targetSlots.DST;
+      if (lineup.length === totalSlots) {
+        // ensure FLEX is one of allowed positions
+        if (counts.FLEX === targetSlots.FLEX) {
+          // Valid lineup
+          const copy = lineup.slice();
+          bestLineups.push({players: copy, salary: salaryLeft, projected: projTotal});
+          // keep topN sorted
+          bestLineups.sort((a,b) => b.projected - a.projected);
+          if (bestLineups.length > topN) bestLineups.pop();
+        }
+        return;
+      }
+
+      // Simple pruning: if we've already found topN and this branch can't beat the worst of topN, prune
+      if (bestLineups.length === topN) {
+        const worstTop = bestLineups[bestLineups.length-1].projected;
+        // compute optimistic upper bound: projTotal + sum of next (slotsLeft) projected from startIdx
+        const slotsLeft = totalSlots - lineup.length;
+        let optimistic = projTotal;
+        // sum next slotsLeft players' projections from filtered starting at startIdx
+        let count = 0;
+        for (let k = startIdx; k < filtered.length && count < slotsLeft; k++) {
+          optimistic += filtered[k].projected;
+          count++;
+        }
+        if (optimistic <= worstTop) return;
+      }
+
+      // iterate candidates starting at startIdx
+      for (let i = startIdx; i < filtered.length; i++) {
+        const p = filtered[i];
+        // skip if player already in lineup
+        if (lineup.find(pl => pl.id === p.id)) continue;
+        if (p.salary > salaryLeft) continue; // can't afford
+
+        // Determine which slot this player could fit into
+        // Try to place in natural position slot first, else consider FLEX
+        const pos = p.position;
+        const canPlace = () => {
+          // copy counts to check
+          const c = Object.assign({}, counts);
+          if (pos === 'QB') {
+            if (c.QB < targetSlots.QB) return 'QB';
+          } else if (pos === 'RB') {
+            if (c.RB < targetSlots.RB) return 'RB';
+            if (c.FLEX < targetSlots.FLEX) return 'FLEX';
+          } else if (pos === 'WR') {
+            if (c.WR < targetSlots.WR) return 'WR';
+            if (c.FLEX < targetSlots.FLEX) return 'FLEX';
+          } else if (pos === 'TE') {
+            if (c.TE < targetSlots.TE) return 'TE';
+            if (c.FLEX < targetSlots.FLEX) return 'FLEX';
+          } else if (pos === 'DST') {
+            if (c.DST < targetSlots.DST) return 'DST';
+          }
+          return false;
+        };
+
+        const slot = canPlace();
+        if (!slot) continue; // can't place
+
+        // Now place
+        counts[slot] = (counts[slot] || 0) + 1;
+        lineup.push(p);
+
+        backtrack(i+1, lineup, counts, salaryLeft - p.salary, projTotal + p.projected, i+1);
+
+        // undo
+        lineup.pop();
+        counts[slot] -= 1;
+      }
+    }
+
+    // Initialize counts
+    const initCounts = {QB:0, RB:0, WR:0, TE:0, FLEX:0, DST:0};
+    // Kick off backtracking
+    backtrack(0, [], initCounts, salaryCap, 0, 0);
+
+    // Map bestLineups projection and salary into cleaner objects
+    const final = bestLineups.map(b => ({
+      projected: b.projected,
+      salaryUsed: salaryCap - b.salary,
+      players: b.players,
+    }));
+
+    setResults(final);
+    setLoading(false);
+  }
+
+  function exportResultsCSV() {
+    if (results.length === 0) return;
+    const rows = [];
+    results.forEach((lineup, idx) => {
+      lineup.players.forEach(p => {
+        rows.push({Lineup: idx+1, Name: p.name, Position: p.position, Team: p.team, Salary: p.salary, Projected: p.projected});
+      });
+      rows.push({});
+    });
+
+    const csv = Papa.unparse(rows);
+    const blob = new Blob([csv], {type: 'text/csv;charset=utf-8;'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'lineups.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  return (
+    <div className="p-6 max-w-4xl mx-auto">
+      <h1 className="text-2xl font-bold mb-4">TNF DraftKings Lineup Generator</h1>
+
+      <div className="bg-white p-4 rounded-lg shadow mb-4">
+        <label className="block mb-2 font-medium">Upload CSV (Name, Position, Team, Salary, Projected)</label>
+        <input type="file" accept=".csv" onChange={handleFile} />
+        <p className="text-sm text-gray-500 mt-2">Tip: If your CSV uses different column names, the app will try to detect common variants (Player, Pos, Proj, etc.).</p>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4">
+        <div className="bg-white p-4 rounded-lg shadow">
+          <label className="block text-sm font-medium">Salary Cap</label>
+          <input className="mt-2 w-full border rounded p-2" type="number" value={salaryCap} onChange={e => setSalaryCap(Number(e.target.value))} />
+        </div>
+        <div className="bg-white p-4 rounded-lg shadow">
+          <label className="block text-sm font-medium">Top N Lineups</label>
+          <input className="mt-2 w-full border rounded p-2" type="number" min={1} value={topN} onChange={e => setTopN(Number(e.target.value))} />
+        </div>
+        <div className="bg-white p-4 rounded-lg shadow flex items-end">
+          <button className="w-full py-2 px-4 bg-blue-600 text-white rounded" onClick={generateLineups} disabled={loading}>{loading ? 'Generating...' : 'Generate Lineups'}</button>
+        </div>
+      </div>
+
+      {error && <div className="bg-red-100 text-red-800 p-3 rounded mb-4">{error}</div>}
+
+      <div className="mb-6">
+        <h2 className="text-xl font-semibold mb-2">Players ({players.length})</h2>
+        <div className="overflow-auto max-h-48 border rounded">
+          <table className="min-w-full text-left text-sm">
+            <thead className="bg-gray-50 sticky top-0">
+              <tr>
+                <th className="p-2">Name</th>
+                <th className="p-2">Pos</th>
+                <th className="p-2">Team</th>
+                <th className="p-2">Salary</th>
+                <th className="p-2">Projected</th>
+              </tr>
+            </thead>
+            <tbody>
+              {players.map(p => (
+                <tr key={p.id} className="border-t">
+                  <td className="p-2">{p.name}</td>
+                  <td className="p-2">{p.position}</td>
+                  <td className="p-2">{p.team}</td>
+                  <td className="p-2">{p.salary}</td>
+                  <td className="p-2">{p.projected}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div>
+        <h2 className="text-xl font-semibold mb-2">Top Lineups</h2>
+        <div className="mb-4 flex gap-2">
+          <button className="py-2 px-4 bg-green-600 text-white rounded" onClick={exportResultsCSV} disabled={results.length===0}>Export CSV</button>
+        </div>
+
+        {results.length === 0 && <p className="text-sm text-gray-600">No lineups yet. Upload a CSV and click Generate Lineups.</p>}
+
+        {results.map((l, idx) => (
+          <div key={idx} className="bg-white p-4 rounded shadow mb-3">
+            <div className="flex justify-between items-center mb-2">
+              <div className="font-semibold">Lineup #{idx+1} — Projected: {l.projected.toFixed(2)} — Salary: {l.salaryUsed}</div>
+            </div>
+            <div className="overflow-auto">
+              <table className="min-w-full text-left text-sm">
+                <thead className="bg-gray-50">
+                  <tr>
+                    <th className="p-2">Name</th>
+                    <th className="p-2">Pos</th>
+                    <th className="p-2">Team</th>
+                    <th className="p-2">Salary</th>
+                    <th className="p-2">Projected</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {l.players.map(p => (
+                    <tr key={p.id} className="border-t">
+                      <td className="p-2">{p.name}</td>
+                      <td className="p-2">{p.position}</td>
+                      <td className="p-2">{p.team}</td>
+                      <td className="p-2">{p.salary}</td>
+                      <td className="p-2">{p.projected}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <footer className="text-xs text-gray-500 mt-6">Note: This generator uses uploaded projections. For best results, include accurate projected fantasy points in your CSV. If you want automated projections or player news integrated, I can add web-source fetching and projection models (requires additional APIs).</footer>
+    </div>
+  );
+}
